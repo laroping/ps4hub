@@ -23,3 +23,20 @@ verify that installation instructions include GoldHEN Package Source/all drives,
 restart 1.28 and confirm the 1.29 PKG is retained, install 1.29 manually, then
 launch it and confirm `/data/pkg/PS4Hub-v1.29.pkg` and older matching PS4Hub updater packages have been removed. Automatic
 installation APIs must not be invoked by the updater.
+
+# Host tests for NTFS, transfers and BGFT recovery
+
+These run the production headers/sources on Windows with small shims from
+`tests/host_shims/`; no PKG or console is needed:
+
+```powershell
+$f = "-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+clang++ $f tests/partition_scan_test.cpp src/partition_scan.cpp -o build/part.exe
+clang++ $f -Itests/host_shims tests/transfer_test.cpp -o build/transfer.exe
+clang++ $f -Itests/host_shims tests/bgft_register_test.cpp -o build/bgft.exe
+```
+
+- `partition_scan_test`: GPT (incl. >2 TB, 4K sectors, backup header), MBR with
+  logical partitions, disks without a table, damaged and foreign contents.
+- `transfer_test`: HTTP range parsing and the threaded USB copy.
+- `bgft_register_test`: leftover download recovery (`0x80990015`).

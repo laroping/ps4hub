@@ -14,8 +14,8 @@ PS4Hub is an on-console PS4 utility for managing `app.db` home layouts, browsing
 
 Download binaries from [Releases](https://github.com/laroping/ps4hub/releases):
 
-- [`ps4hub.pkg`](https://github.com/laroping/ps4hub/releases/download/v1.29/ps4hub.pkg) - PS4Hub v1.29 (`CPAN00001`).
-- [`ps4-ps5-package-sender.exe`](https://github.com/laroping/ps4hub/releases/download/v1.29/ps4-ps5-package-sender.exe) - PS4-PS5 Package Sender v1.0.0 (Windows x64 binary, Rust + Tauri 2 / WebView2).
+- [`ps4hub.pkg`](https://github.com/laroping/ps4hub/releases/download/v1.30/ps4hub.pkg) - PS4Hub v1.30 (`CPAN00001`).
+- [`ps4-ps5-package-sender.exe`](https://github.com/laroping/ps4hub/releases/download/v1.30/ps4-ps5-package-sender.exe) - PS4-PS5 Package Sender v1.1.0 (Windows x64 binary, Rust + Tauri 2 / WebView2).
 
 ---
 
@@ -33,7 +33,7 @@ C++17 PS4 homebrew application built with OpenOrbis, Dear ImGui, SQLite3, and `l
 - **Home Layout (`app.db`):** pin, reorder, hide or restore tiles (including `"What's New"` and `"PlayStation Store"`), save/load layout profiles, backup & restore `app.db`, and experimental `Rebuild game database (Untested)`.
 - **Title & Add-on Manager:** inspects installed Base, Patch, and DLC sizes/versions and uninstalls individual updates or DLC.
 - **Remote Package Installer (`:12800`):** LAN HTTP server compatible with flatZ RPI / PS4-PS5 Package Sender, with on-console transfer queue and pause/resume/stop controls.
-- **NTFS USB Explorer & Direct `.pkg` Installer:** browse NTFS-formatted USB drives (HDD/SSD/flash) directly on PS4 and install `.pkg` files locally without converting to exFAT; PS4 shell exFAT mounts are read-only.
+- **NTFS USB Explorer & Direct `.pkg` Installer:** browse NTFS-formatted USB drives (HDD/SSD/flash, MBR or GPT) directly on PS4 and install `.pkg` files locally without converting to exFAT; PS4 shell exFAT mounts are read-only.
 - **App Catalog:** downloads and installs curated homebrew packages directly on the console.
 - **WebKit & Autoloader:** bundles the offline GoldHEN autoloader from [ps4webkit](https://github.com/laroping/ps4webkit) (`5.05-14.02`), adds local (`/load/`) and online (`https://laroping.github.io/ps4webkit/`) bookmarks, and supports `Restore Defaults`.
 - **GoldHEN Plugins & Game Patches:** installs and toggles YouTube AdBlock (+ SponsorBlock), No Share Watermark, and GoldHEN XML game patches.
@@ -51,7 +51,7 @@ Windows desktop client written in Rust and Tauri 2 (WebView2).
 ### Capabilities
 - **HTTP Streaming Server:** multi-threaded LAN server with `Range` support, throughput metering, interface/port selection, and port-conflict detection.
 - **Console Protocols:** supports PS4 RPI (flatZ) / PS4Hub (`HTTP :12800`), PS5 etaHEN DPI v2 (`HTTP :12800`), and DPI v1 (`TCP :9090`).
-- **Library & Queue:** base directory scanner, drag-and-drop PKG ingestion, automatic `PARAM.SFO`/icon extraction, sequential install queue, and LAN console discovery.
+- **Library & Queue:** base directory scanner, drag-and-drop PKG ingestion, automatic `PARAM.SFO`/icon extraction, sequential install queue that is kept between sessions, automatic retry when an old failed download blocks a package (`0x80990015`), and LAN console discovery.
 
 ---
 

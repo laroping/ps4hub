@@ -48,7 +48,9 @@ python tools\ui_preview.py                         # UI preview in a browser (mo
 
 * On the first server start Windows Firewall asks for permission. Allow **Private networks**,
   otherwise the console cannot download.
-* Config: `%APPDATA%\com.pkgsender.ps4\config.json`.
+* Config: `%APPDATA%\com.pkgsender.ps4\config.json`. The queue is kept next to it in `queue.json`; with
+  Queue Scanner on, items still waiting continue after a restart.
+* "Add all to Queue" sorts by name. Enable *Config → Queue order* to keep the order files were added in.
 * Drag & drop PKG files or whole folders onto the window (they appear in Library → Added).
 
 ## Credits

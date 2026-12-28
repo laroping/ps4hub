@@ -5,7 +5,7 @@
 # ---------------------------------------------------------------------------
 
 TITLE       := PS4Hub
-VERSION     := 1.29
+VERSION     := 1.30
 TITLE_ID    := CPAN00001
 CONTENT_ID  := IV0000-CPAN00001_00-CONTROLPANEL0000
 OUTPUT_PKG  := ps4hub.pkg
@@ -68,7 +68,8 @@ CXXFLAGS    := $(TARGET) $(SYSINC) -isystem $(TOOLCHAIN)/include/c++/v1 $(DEFS) 
                -DIMGUI_DISABLE_DEMO_WINDOWS -DIMGUI_DISABLE_DEBUG_TOOLS
 SQLITE_DEFS := -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_MEMSTATUS=0 \
                -DSQLITE_DQS=0 -DHAVE_USLEEP=1 -Wno-everything
-LDFLAGS     := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr -L$(TOOLCHAIN)/lib
+LDFLAGS     := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr -L$(TOOLCHAIN)/lib \
+               --wrap=sceVideoOutGetResolutionStatus
 
 # Package contents --------------------------------------------------------------
 SCE_FILES   := sce_sys/about/right.sprx sce_sys/param.sfo sce_sys/icon0.png

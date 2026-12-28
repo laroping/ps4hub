@@ -270,6 +270,7 @@ fn main() {
                     env!("CARGO_PKG_VERSION")
                 ),
             );
+            core.load_queue();
             core.load_dragged();
             let auto_scan = core.inner.lock().unwrap().cfg.auto_scan;
             if auto_scan {

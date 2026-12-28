@@ -13,6 +13,7 @@ window.I18N = {
     "cfg.autoScan": "Auto scan", "cfg.autoScanD": "Auto scan base path on Startup", "cfg.deepScan": "Deepscan", "cfg.deepScanD": "Scan sub directories for pkg files",
     "cfg.features": "Features", "cfg.urlPrefix": "URL Prefix", "cfg.urlPrefixD": "Prefix Serving File URL with full file path, makes each file unique",
     "cfg.queueScanner": "Queue Scanner", "cfg.queueScannerD": "Enable Queue Scanner to automatically start the next install process on the Queue",
+    "cfg.keepOrder": "Queue order", "cfg.keepOrderD": "\"Add all to Queue\" keeps the order in which you added the files (off: sorted by name)",
     "cfg.ps": "Playstation Configuration", "cfg.psIp": "Playstation IP", "cfg.findPs": "Search for PlayStation in Network", "cfg.psApp": "Playstation App", "cfg.appPort": "App Port", "cfg.test": "Test connection",
     "cfg.params": "Parameters", "cfg.poll": "Progress poll (ms)", "cfg.parallel": "Parallel installs", "cfg.delay": "Delay between (s)", "cfg.timeout": "Timeout (s)",
     "cfg.checkInst": "Check installed", "cfg.checkInstD": "Skip games that are already installed (flatZ, is_exists)",

@@ -54,6 +54,9 @@ pub struct Console {
 pub struct InstallMeta<'a> {
     pub title: &'a str,
     pub content_id: &'a str,
+    /// Library kind ("Game", "Patch", "DLC", ...), selects the BGFT task type.
+    pub kind: &'a str,
+    pub size: u64,
     pub icon_url: Option<String>,
 }
 
@@ -61,6 +64,12 @@ pub enum InstallOutcome {
     Task(i64),
     AlreadyInstalled,
     Sent,
+}
+
+enum Recovery {
+    Running(i64),
+    Removed,
+    NotPossible,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -86,22 +95,61 @@ fn num(v: &Value, k: &str) -> Option<i64> {
     }
 }
 
+const ERR_TASK_DUPLICATED: u32 = 0x8099_0015;
+const ERR_ALREADY_DOWNLOADING: u32 = 0x8099_0086;
+
 pub fn describe_error_code(code: u32) -> String {
-    format!("error 0x{code:08X}")
+    let hint = match code {
+        ERR_TASK_DUPLICATED | ERR_ALREADY_DOWNLOADING => {
+            " - this package is already in Notifications > Downloads on the console, delete it there and retry"
+        }
+        0x8099_0019 => " - the download no longer exists on the console",
+        0x8099_0088 => " - already installed",
+        _ => "",
+    };
+    format!("error 0x{code:08X}{hint}")
 }
 
-fn flatz_fail(v: &Value) -> String {
+/// Failure reported by the console, with its error code when it sent one.
+struct Failure {
+    code: Option<u32>,
+    msg: String,
+}
+
+impl From<String> for Failure {
+    fn from(msg: String) -> Self {
+        Self { code: None, msg }
+    }
+}
+
+impl Failure {
+    fn is_duplicate(&self) -> bool {
+        matches!(
+            self.code,
+            Some(ERR_TASK_DUPLICATED) | Some(ERR_ALREADY_DOWNLOADING)
+        )
+    }
+}
+
+fn flatz_fail(v: &Value) -> Failure {
     if let Some(c) = num(v, "error_code") {
-        return describe_error_code(c as u32);
+        return Failure {
+            code: Some(c as u32),
+            msg: describe_error_code(c as u32),
+        };
     }
     if let Some(e) = v["error"].as_str() {
-        return e.to_string();
+        return e.to_string().into();
     }
-    format!("console returned: {v}")
+    format!("console returned: {v}").into()
 }
 
 impl Console {
     fn flatz_post(&self, path: &str, body: Value) -> Result<Value, String> {
+        self.flatz_call(path, body).map_err(|f| f.msg)
+    }
+
+    fn flatz_call(&self, path: &str, body: Value) -> Result<Value, Failure> {
         let payload = body.to_string();
         let r = http::request(
             &self.ip,
@@ -123,18 +171,89 @@ impl Console {
     pub fn install(&self, url: &str, meta: &InstallMeta) -> Result<InstallOutcome, String> {
         match self.target {
             Target::Flatz => {
-                let v = self.flatz_post(
-                    "/api/install",
-                    json!({ "type": "direct", "packages": [url] }),
-                )?;
-                match num(&v, "task_id") {
-                    Some(id) if id >= 0 => Ok(InstallOutcome::Task(id)),
-                    _ => Ok(InstallOutcome::AlreadyInstalled),
-                }
+                let res = match self.flatz_install(url) {
+                    Err(f) if f.is_duplicate() => match self.recover_duplicate(meta) {
+                        Recovery::Running(id) => Ok(InstallOutcome::Task(id)),
+                        Recovery::Removed => self.flatz_install(url),
+                        Recovery::NotPossible => Err(f),
+                    },
+                    r => r,
+                };
+                res.map_err(|f| f.msg)
             }
             Target::EtaV2 => self.eta_v2_install(url, meta),
             Target::EtaV1 => self.eta_v1_install(url, meta),
         }
+    }
+
+    fn flatz_install(&self, url: &str) -> Result<InstallOutcome, Failure> {
+        let v = self.flatz_call(
+            "/api/install",
+            json!({ "type": "direct", "packages": [url] }),
+        )?;
+        Ok(match num(&v, "task_id") {
+            Some(id) if id >= 0 => InstallOutcome::Task(id),
+            _ => InstallOutcome::AlreadyInstalled,
+        })
+    }
+
+    /// A failed or abandoned download stays registered on the console and makes
+    /// it refuse the same package with 0x80990015. Continue that download when
+    /// it still works, otherwise remove it so the install can be sent again. A
+    /// running download of a different file with the same content id is kept.
+    fn recover_duplicate(&self, meta: &InstallMeta) -> Recovery {
+        if meta.content_id.is_empty() {
+            return Recovery::NotPossible;
+        }
+        let sub_type = match meta.kind {
+            "DLC" => 7,
+            "Patch" => 8,
+            _ => 6,
+        };
+        let id = match self.flatz_call(
+            "/api/find_task",
+            json!({ "content_id": meta.content_id, "sub_type": sub_type }),
+        ) {
+            Ok(v) => match num(&v, "task_id") {
+                Some(id) if id >= 0 => id,
+                _ => return Recovery::NotPossible,
+            },
+            Err(_) => return Recovery::NotPossible,
+        };
+        if let Ok(first) = self.progress(id) {
+            if first.error == 0 {
+                let same_file = first.length_total == meta.size;
+                if same_file {
+                    let _ = self.task_action("resume", id);
+                }
+                if self.is_moving(id, &first) {
+                    return if same_file {
+                        Recovery::Running(id)
+                    } else {
+                        Recovery::NotPossible
+                    };
+                }
+            }
+        }
+        let _ = self.task_action("stop", id);
+        match self.task_action("unregister", id) {
+            Ok(()) => Recovery::Removed,
+            Err(_) => Recovery::NotPossible,
+        }
+    }
+
+    /// Watches a task for up to two seconds: a stuck one reports no error.
+    fn is_moving(&self, id: i64, first: &Progress) -> bool {
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(500));
+            match self.progress(id) {
+                Ok(p) if p.error != 0 => return false,
+                Ok(p) if p.transferred_total != first.transferred_total => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     fn eta_v2_install(&self, url: &str, meta: &InstallMeta) -> Result<InstallOutcome, String> {

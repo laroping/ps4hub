@@ -16,6 +16,7 @@ struct NtfsDeviceInfo {
   std::string label;       // human-friendly label for the picker
   bool shellMount = false; // true: already mounted by shell, no ntfs-3g
   uint64_t totalSize = 0;  // best-effort size (0 when unknown)
+  uint64_t offset = 0;     // volume start inside `path` (GPT whole disk)
 };
 
 class NtfsManager {
@@ -48,11 +49,17 @@ public:
 private:
   NtfsManager() = default;
 
-  bool detectDevice();
   bool detectShellMount(); // PS4 shell auto-mount (/mnt/usb*, /mnt/ext*)
+
+  // One file kept open for sequential reads. Call with mutex_ held.
+  bool openFile(const std::string &path);
+  void closeFile();
 
   mutable std::mutex mutex_;
   void *vol_ = nullptr;   // ntfs_volume* when ntfs-3g owns the mount
+  void *openInode_ = nullptr; // ntfs_inode* of openPath_
+  void *openAttr_ = nullptr;  // ntfs_attr* (unnamed $DATA) of openPath_
+  std::string openPath_;
   std::string devPath_;   // display name ("/dev/da0s1" or "/mnt/usb0")
   std::string rootPath_;  // real FS root when using shell mount
   bool useShell_ = false; // true: read via plain POSIX from rootPath_

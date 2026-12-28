@@ -2,7 +2,7 @@
 //! the snapshot pump that feeds the UI.
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,6 +39,8 @@ pub struct Config {
     pub animations: bool,
     pub glass: String,
     pub confirm_exit: bool,
+    /// "Add all to Queue" keeps the order files were added in.
+    pub keep_add_order: bool,
     pub dragged_files: Vec<String>,
 }
 
@@ -67,6 +69,7 @@ impl Default for Config {
             animations: true,
             glass: "light".into(),
             confirm_exit: true,
+            keep_add_order: false,
             dragged_files: vec![],
         }
     }
@@ -94,7 +97,8 @@ pub struct LibFile {
     pub icon: Option<(u64, u32)>,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
 pub struct QueueItem {
     pub qid: u64,
     pub file_id: String,
@@ -168,6 +172,9 @@ pub struct Inner {
     last_finish: Option<Instant>,
 }
 
+/// What makes the queue worth writing to disk again (progress does not).
+type QueueKey = (u64, String, Option<i64>, Option<String>);
+
 #[derive(Serialize)]
 pub struct Snapshot {
     pub cfg: Config,
@@ -182,6 +189,8 @@ pub struct Core {
     pub inner: Mutex<Inner>,
     pub server: HttpServer,
     cfg_path: PathBuf,
+    queue_path: PathBuf,
+    saved_queue: Mutex<Vec<QueueKey>>,
     dirty: AtomicBool,
     lib_dirty: AtomicBool,
     next_qid: AtomicU64,
@@ -264,6 +273,15 @@ pub fn build_libfile(path: &Path, source: &str) -> Option<LibFile> {
     })
 }
 
+/// Replaces a JSON file atomically.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> bool {
+    let Ok(text) = serde_json::to_string_pretty(value) else {
+        return false;
+    };
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok()
+}
+
 fn is_pkg(p: &Path) -> bool {
     p.extension()
         .map(|e| e.eq_ignore_ascii_case("pkg"))
@@ -317,6 +335,8 @@ impl Core {
                     last_finish: None,
                 }),
                 server: HttpServer::new(log),
+                queue_path: cfg_path.with_file_name("queue.json"),
+                saved_queue: Mutex::new(vec![]),
                 cfg_path,
                 dirty: AtomicBool::new(true),
                 lib_dirty: AtomicBool::new(true),
@@ -376,10 +396,74 @@ impl Core {
         if let Some(dir) = self.cfg_path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let tmp = self.cfg_path.with_extension("tmp");
-        if std::fs::write(&tmp, serde_json::to_string_pretty(&cfg).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.cfg_path);
+        write_json(&self.cfg_path, &cfg);
+    }
+
+    /// Writes the queue when items, their order or their state changed.
+    fn save_queue(&self) {
+        let mut saved = self.saved_queue.lock().unwrap();
+        let queue = {
+            let g = self.inner.lock().unwrap();
+            let same = saved.len() == g.queue.len()
+                && saved.iter().zip(&g.queue).all(|(k, q)| {
+                    k.0 == q.qid && k.1 == q.status && k.2 == q.task_id && k.3 == q.error
+                });
+            if same {
+                return;
+            }
+            g.queue.clone()
+        };
+        if let Some(dir) = self.queue_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
+        if write_json(&self.queue_path, &queue) {
+            *saved = queue
+                .into_iter()
+                .map(|q| (q.qid, q.status, q.task_id, q.error))
+                .collect();
+        }
+    }
+
+    /// Restores the queue of the previous session.
+    pub fn load_queue(&self) {
+        let Some(mut queue) = std::fs::read_to_string(&self.queue_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<QueueItem>>(&s).ok())
+        else {
+            return;
+        };
+        for q in queue.iter_mut() {
+            q.speed = 0;
+            q.rest_sec = None;
+            q.icon = pkg::read_meta(Path::new(&q.path)).icon;
+            let on_console = q.task_id.is_some() && Target::parse(&q.target).has_progress_api();
+            match q.status.as_str() {
+                // The console owns these downloads, keep following them.
+                "downloading" | "paused" if on_console => {}
+                // Never reached the console.
+                "sending" => q.status = "queued".into(),
+                "downloading" | "paused" | "waiting" => {
+                    q.status = "stopped".into();
+                    q.error = Some("the app was closed during this transfer".into());
+                    q.finished_at = Some(now_ms());
+                }
+                _ => {}
+            }
+            self.server.register(Entry {
+                id: q.file_id.clone(),
+                path: PathBuf::from(&q.path),
+                name: q.name.clone(),
+                icon: q.icon,
+            });
+        }
+        if queue.is_empty() {
+            return;
+        }
+        let next = queue.iter().map(|q| q.qid).max().unwrap_or(0) + 1;
+        self.next_qid.fetch_max(next, Ordering::Relaxed);
+        self.log("info", format!("Restored {} queue item(s)", queue.len()));
+        self.inner.lock().unwrap().queue = queue;
+        self.mark_dirty();
     }
 
     pub fn ensure_server_ip(&self) {
@@ -801,6 +885,19 @@ impl Core {
     pub fn queue_add(&self, ids: &[String]) -> usize {
         let mut g = self.inner.lock().unwrap();
         let target = g.cfg.ps_app.clone();
+        let mut ids: Vec<&String> = ids.iter().collect();
+        if g.cfg.keep_add_order {
+            // The library is sorted by title; `dragged_files` remembers the
+            // order files were added in. Others keep their place at the end.
+            let order: HashMap<String, usize> = g
+                .cfg
+                .dragged_files
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (file_id(p), i))
+                .collect();
+            ids.sort_by_key(|id| order.get(*id).copied().unwrap_or(usize::MAX));
+        }
         let mut n = 0;
         for id in ids {
             if g.queue.iter().any(|q| {
@@ -930,6 +1027,9 @@ impl Core {
         if console.ip.is_empty() {
             return fail("PlayStation IP is not set (Config tab)".into());
         }
+        if !Path::new(&item.path).is_file() {
+            return fail(format!("file not found: {}", item.path));
+        }
         if !server_ok && self.start_server(true).is_err() {
             return fail("local server is not running".into());
         }
@@ -972,6 +1072,8 @@ impl Core {
         let meta = InstallMeta {
             title: &item.title,
             content_id: &item.content_id,
+            kind: &item.kind,
+            size: item.size,
             icon_url,
         };
         match console.install(&url, &meta) {
@@ -1226,6 +1328,7 @@ impl Core {
                         }
                     }
                     if c.dirty.swap(false, Ordering::AcqRel) {
+                        c.save_queue();
                         c.emit_snapshot();
                     }
                 }
@@ -1290,12 +1393,18 @@ impl Core {
                 let Some(q) = g.queue.iter_mut().find(|q| q.qid == qid) else {
                     continue;
                 };
+                // Small packages finish between two polls: the console has
+                // already dropped the task, or never reports any progress.
+                // Then the bytes this server delivered are what counts.
+                let st = self.server.stats(&q.file_id);
+                let all_sent = q.size > 0 && st.active == 0 && st.covered() >= q.size;
                 if q.status != "downloading" {
                     continue;
                 }
                 match res {
                     Ok(p) => {
-                        q.poll_failures = 0;
+                        let silent = all_sent && p.error == 0 && p.transferred_total == 0;
+                        q.poll_failures = if silent { q.poll_failures + 1 } else { 0 };
                         let total = if p.length_total > 0 {
                             p.length_total
                         } else {
@@ -1333,7 +1442,9 @@ impl Core {
                                     q.error.clone().unwrap_or_default()
                                 ),
                             ));
-                        } else if total > 0 && p.transferred_total >= total {
+                        } else if (total > 0 && p.transferred_total >= total)
+                            || q.poll_failures >= 2
+                        {
                             q.status = "completed".into();
                             q.progress = 100.0;
                             q.rest_sec = None;
@@ -1350,7 +1461,21 @@ impl Core {
                     }
                     Err(e) => {
                         q.poll_failures += 1;
-                        if q.poll_failures >= 8 {
+                        if all_sent && q.poll_failures >= 2 {
+                            q.status = "completed".into();
+                            q.progress = 100.0;
+                            q.transferred = q.size;
+                            q.rest_sec = None;
+                            q.speed = 0;
+                            q.finished_at = Some(now_ms());
+                            done_msg = Some((
+                                "ok",
+                                format!(
+                                    "{}: download finished, the console is installing it",
+                                    q.title
+                                ),
+                            ));
+                        } else if q.poll_failures >= 8 {
                             q.status = "failed".into();
                             q.error = Some(format!("lost contact with task: {e}"));
                             q.finished_at = Some(now_ms());
@@ -1469,6 +1594,7 @@ impl Core {
             return;
         }
         self.save_config();
+        self.save_queue();
         self.server.stop();
     }
 }
@@ -1557,6 +1683,139 @@ mod e2e {
         core.stop_server();
         std::net::TcpListener::bind(("0.0.0.0", 18339))
             .expect("port must be released right after stop");
+        core.shutdown();
+    }
+
+    /// Minimal package: just the header fields the app and the mock read.
+    fn fake_pkg(path: &Path, content_id: &str, size: usize) {
+        let mut b = vec![0u8; size];
+        b[..4].copy_from_slice(b"\x7FCNT");
+        b[0x40..0x40 + content_id.len()].copy_from_slice(content_id.as_bytes());
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn test_core(dir: &Path) -> Arc<Core> {
+        let core = Core::new(dir.join("cfg.json"));
+        let mut g = core.inner.lock().unwrap();
+        g.cfg.server_ip = "127.0.0.1".into();
+        g.cfg.ps_ip = "127.0.0.1".into();
+        g.cfg.app_port = 12855;
+        g.cfg.poll_interval_ms = 500;
+        g.cfg.delay_between_s = 0;
+        drop(g);
+        core
+    }
+
+    #[test]
+    fn queue_survives_restart_and_keeps_add_order() {
+        let dir = std::env::temp_dir().join("pkgsender-queue");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["zeta.pkg", "Alpha.pkg", "mid.pkg", "beta.pkg", "eta.pkg"];
+        for n in names {
+            fake_pkg(&dir.join(n), "", 4096);
+        }
+        let core = test_core(&dir);
+        core.load_queue(); // no file yet
+        core.add_dragged(names.iter().map(|n| dir.join(n)).collect());
+        wait(&core, "drag", 10, |g| g.library.len() == names.len());
+        let ids: Vec<String> = {
+            let g = core.inner.lock().unwrap();
+            g.library.iter().map(|f| f.id.clone()).collect()
+        };
+        let queued = |c: &Core| -> Vec<String> {
+            let g = c.inner.lock().unwrap();
+            g.queue.iter().map(|q| q.name.clone()).collect()
+        };
+        core.queue_add(&ids);
+        assert_eq!(
+            queued(&core),
+            ["Alpha.pkg", "beta.pkg", "eta.pkg", "mid.pkg", "zeta.pkg"]
+        );
+        let qids: Vec<u64> = core.snapshot(false).queue.iter().map(|q| q.qid).collect();
+        core.queue_remove(&qids);
+        core.inner.lock().unwrap().cfg.keep_add_order = true;
+        core.queue_add(&ids);
+        assert_eq!(queued(&core), names);
+
+        {
+            let mut g = core.inner.lock().unwrap();
+            let q = &mut g.queue;
+            q[0].status = "downloading".into(); // on the console
+            q[0].target = "flatz".into();
+            q[0].task_id = Some(7);
+            q[1].status = "sending".into();
+            q[2].status = "downloading".into(); // etaHEN: no task to follow
+            q[2].target = "etahen_v2".into();
+            q[3].status = "completed".into();
+        }
+        core.shutdown();
+
+        let core = test_core(&dir);
+        core.load_queue();
+        assert_eq!(queued(&core), names);
+        let q = core.snapshot(false).queue;
+        let st: Vec<&str> = q.iter().map(|q| q.status.as_str()).collect();
+        assert_eq!(
+            st,
+            ["downloading", "queued", "stopped", "completed", "queued"]
+        );
+        assert_eq!(q[0].task_id, Some(7));
+        core.load_dragged();
+        core.queue_add(&ids[..1]); // "Alpha" is still queued
+        assert_eq!(core.snapshot(false).queue.len(), names.len());
+        core.queue_remove(&[q[1].qid]);
+        core.queue_add(&ids[..1]);
+        let last = core.snapshot(false).queue.last().unwrap().qid;
+        assert!(q.iter().all(|x| x.qid < last), "queue ids must stay unique");
+
+        std::fs::write(dir.join("queue.json"), "{ broken").unwrap();
+        let core = test_core(&dir);
+        core.load_queue();
+        assert!(core.snapshot(false).queue.is_empty());
+    }
+
+    /// Needs `python tools/mock_console.py 12855` running.
+    #[test]
+    #[ignore]
+    fn small_and_leftover_packages() {
+        let dir = std::env::temp_dir().join("pkgsender-small");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The mock forgets tasks under 1 MB as soon as they finish, and starts
+        // with leftovers for the STALE (failed) and STUCK (no progress) ids.
+        let small = "UP0000-CUSA00001_00-SMALL00000000000";
+        let stale = "UP0000-CUSA00002_00-STALE00000000000";
+        let stuck = "UP0000-CUSA00003_00-STUCK00000000000";
+        fake_pkg(&dir.join("small.pkg"), small, 300_000);
+        fake_pkg(&dir.join("stale.pkg"), stale, 3_000_000);
+        fake_pkg(&dir.join("stuck.pkg"), stuck, 3_000_000);
+        let core = test_core(&dir);
+        core.inner.lock().unwrap().cfg.server_port = 18340;
+        core.start_server(true).unwrap();
+        core.add_dragged(vec![dir.clone()]);
+        wait(&core, "drag", 10, |g| g.library.len() == 3);
+        let ids: Vec<String> = {
+            let g = core.inner.lock().unwrap();
+            g.library.iter().map(|f| f.id.clone()).collect()
+        };
+        core.spawn_workers();
+        assert_eq!(core.queue_add(&ids), 3);
+        wait(&core, "all complete", 50, |g| {
+            assert!(
+                g.queue.iter().all(|q| q.status != "failed"),
+                "{:?}",
+                g.queue.iter().map(|q| &q.error).collect::<Vec<_>>()
+            );
+            g.queue.iter().all(|q| q.status == "completed")
+        });
+        std::fs::remove_file(dir.join("small.pkg")).unwrap();
+        let qid = core.snapshot(false).queue[0].qid;
+        core.queue_reset(&[qid]);
+        wait(&core, "missing file", 10, |g| {
+            g.queue[0].status == "failed"
+                && g.queue[0].error.as_deref().unwrap_or("").contains("not found")
+        });
         core.shutdown();
     }
 }

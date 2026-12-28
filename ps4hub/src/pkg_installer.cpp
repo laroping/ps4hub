@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include "bgft_api.h"
+#include "bgft_register.h"
 #include "http_client.h"
 #include "platform.h"
 #include "sfo_parser.h"
@@ -286,20 +286,8 @@ bool installDirect(const std::vector<std::string> &urls,
   out.isPatch = isPatch(h.contentType);
 
   int32_t taskId = Bgft::kInvalidTask;
-  // For patches we try the debug register entry first (that's what RPI
-  // NextGen uses). If it fails (e.g. the FW's BGFT rejects a patch whose
-  // base game was installed via a different path) fall back to the normal
-  // registerTask; some firmwares accept patches through it too.
-  int32_t rc;
-  if (out.isPatch && bgft->debugRegisterPkg) {
-    rc = bgft->debugRegisterPkg(&p, &taskId);
-    if (rc != 0 && rc != Bgft::kErrAlreadyInstalled)
-      rc = bgft->registerTask(&p, &taskId);
-  } else {
-    rc = bgft->registerTask(&p, &taskId);
-    if (rc != 0 && rc != Bgft::kErrAlreadyInstalled && bgft->debugRegisterPkg)
-      rc = bgft->debugRegisterPkg(&p, &taskId);
-  }
+  int32_t rc = Bgft::registerPackage(*bgft, p, out.isPatch, h.contentType,
+                                     taskId);
   if (rc == Bgft::kErrAlreadyInstalled) {
     out.alreadyInstalled = true;
     out.taskId = -1;
@@ -316,6 +304,9 @@ bool installDirect(const std::vector<std::string> &urls,
     char b[64];
     std::snprintf(b, sizeof(b), "download registration rejected (0x%08X)",
                   (unsigned)rc);
+    if (Bgft::isDuplicate(rc))
+      return fail(out, h.contentId + " is already in Notifications > "
+                                     "Downloads; delete it there and retry");
     return fail(out, b);
   }
   out.taskId = taskId;
@@ -448,16 +439,8 @@ bool installFromFile(const std::string &localPath, const std::string &serveUrl,
   p.packageSize = fileSize;
 
   int32_t taskId = Bgft::kInvalidTask;
-  int32_t rc;
-  if (out.isPatch && bgft->debugRegisterPkg) {
-    rc = bgft->debugRegisterPkg(&p, &taskId);
-    if (rc != 0 && rc != Bgft::kErrAlreadyInstalled)
-      rc = bgft->registerTask(&p, &taskId);
-  } else {
-    rc = bgft->registerTask(&p, &taskId);
-    if (rc != 0 && rc != Bgft::kErrAlreadyInstalled && bgft->debugRegisterPkg)
-      rc = bgft->debugRegisterPkg(&p, &taskId);
-  }
+  int32_t rc = Bgft::registerPackage(*bgft, p, out.isPatch, h.contentType,
+                                     taskId);
 
   if (rc == Bgft::kErrAlreadyInstalled) {
     out.alreadyInstalled = true;
@@ -475,6 +458,9 @@ bool installFromFile(const std::string &localPath, const std::string &serveUrl,
     char b[64];
     std::snprintf(b, sizeof(b), "download registration rejected (0x%08X)",
                   (unsigned)rc);
+    if (Bgft::isDuplicate(rc))
+      return fail(out, h.contentId + " is already in Notifications > "
+                                     "Downloads; delete it there and retry");
     return fail(out, b);
   }
   out.taskId = taskId;

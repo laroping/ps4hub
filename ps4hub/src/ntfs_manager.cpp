@@ -14,6 +14,7 @@
 #include <orbis/libkernel.h>
 
 #include "network_service.h"
+#include "partition_scan.h"
 
 extern "C" {
 #include "ntfs-3g/attrib.h"
@@ -48,8 +49,31 @@ namespace {
 struct PS4DevPriv {
   int fd;
   int64_t pos;
-  int64_t size; // from OrbisKernelLseek SEEK_END, or 0 if unknown
+  int64_t size;           // volume size, or 0 if unknown
+  int64_t base = 0;       // volume start on the device (GPT disks)
+  int64_t fixedSize = 0;  // size from the partition table, 0 = ask the device
+  int64_t sector = 512;   // logical sector size of the device
 };
+
+// Opens a raw device read-only. sceKernelOpen is a thinner wrapper that
+// succeeds in cases where libc open() is rejected.
+int openRaw(const char *path) {
+  int fd = sceKernelOpen(path, 0 /*O_RDONLY*/, 0);
+  return fd >= 0 ? fd : ::open(path, O_RDONLY);
+}
+
+// Raw devices only accept whole-sector reads: a 512-byte read fails on
+// drives with 4096-byte logical sectors (some large USB HDDs).
+int64_t probeSectorSize(int fd) {
+  char buf[4096];
+  for (int64_t size : {512, 4096}) {
+    if (lseek(fd, 0, SEEK_SET) == (off_t)-1)
+      break;
+    if (::read(fd, buf, (size_t)size) == (ssize_t)size)
+      return size;
+  }
+  return 0;
+}
 
 int ps4_dev_open(struct ntfs_device *dev, int flags) {
   PS4DevPriv *p = (PS4DevPriv *)dev->d_private;
@@ -82,7 +106,9 @@ int ps4_dev_open(struct ntfs_device *dev, int flags) {
   }
   p->fd = fd;
   p->pos = 0;
-  p->size = (int64_t)lseek(fd, 0, SEEK_END);
+  p->size = p->fixedSize ? p->fixedSize : (int64_t)lseek(fd, 0, SEEK_END);
+  int64_t sector = probeSectorSize(fd);
+  p->sector = sector ? sector : 512;
   lseek(fd, 0, SEEK_SET);
   NDevSetOpen(dev);
   NDevSetBlock(dev);
@@ -101,21 +127,25 @@ int ps4_dev_close(struct ntfs_device *dev) {
 }
 
 s64 ps4_dev_seek(struct ntfs_device *dev, s64 offset, int whence) {
+  // Reads always carry their own absolute offset, so only track the position.
   PS4DevPriv *p = (PS4DevPriv *)dev->d_private;
-  off_t r = lseek(p->fd, (off_t)offset, whence);
-  if (r == (off_t)-1)
+  s64 target = whence == SEEK_CUR   ? p->pos + offset
+               : whence == SEEK_END ? p->size + offset
+                                    : offset;
+  if (target < 0) {
+    errno = EINVAL;
     return -1;
-  p->pos = (int64_t)r;
-  return (s64)r;
+  }
+  p->pos = target;
+  return target;
 }
 
-// FreeBSD / Orbis block devices require I/O aligned to a 512-byte sector.
+// FreeBSD / Orbis block devices require I/O aligned to a whole sector.
 // Unaligned read returns EINVAL. ntfs-3g asks for arbitrary offsets and
 // sizes, so we bounce through an aligned temp buffer and copy out the slice
 // the caller actually wanted.
-constexpr int64_t kSector = 512;
-
-s64 ps4_dev_aligned_pread(int fd, void *buf, s64 count, s64 offset) {
+s64 ps4_dev_aligned_pread(int fd, void *buf, s64 count, s64 offset,
+                          int64_t kSector) {
   if (count <= 0)
     return 0;
 
@@ -183,29 +213,22 @@ s64 ps4_dev_aligned_pread(int fd, void *buf, s64 count, s64 offset) {
   return (s64)useful;
 }
 
+s64 ps4_dev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 offset) {
+  PS4DevPriv *p = (PS4DevPriv *)dev->d_private;
+  return ps4_dev_aligned_pread(p->fd, buf, count, p->base + offset, p->sector);
+}
+
 s64 ps4_dev_read(struct ntfs_device *dev, void *buf, s64 count) {
   PS4DevPriv *p = (PS4DevPriv *)dev->d_private;
-  s64 got = ps4_dev_aligned_pread(p->fd, buf, count, p->pos);
-  if (got > 0) {
-    lseek(p->fd, (off_t)(p->pos + got), SEEK_SET);
+  s64 got = ps4_dev_pread(dev, buf, count, p->pos);
+  if (got > 0)
     p->pos += got;
-  }
   return got;
 }
 
 s64 ps4_dev_write(struct ntfs_device *, const void *, s64) {
   errno = EROFS;
   return -1; // we open NTFS read-only; writes refused
-}
-
-s64 ps4_dev_pread(struct ntfs_device *dev, void *buf, s64 count, s64 offset) {
-  PS4DevPriv *p = (PS4DevPriv *)dev->d_private;
-  s64 got = ps4_dev_aligned_pread(p->fd, buf, count, offset);
-  if (got > 0) {
-    p->pos = offset + got;
-    lseek(p->fd, (off_t)p->pos, SEEK_SET);
-  }
-  return got;
 }
 
 s64 ps4_dev_pwrite(struct ntfs_device *, const void *, s64, s64) {
@@ -251,27 +274,6 @@ bool NtfsManager::isShellMount() const {
   return useShell_;
 }
 
-bool NtfsManager::detectDevice() {
-  static const char *kDevices[] = {"/dev/da0s1", "/dev/da1s1", "/dev/da0",
-                                   "/dev/da1",   "/dev/da0s2", "/dev/da1s2"};
-  for (auto dev : kDevices) {
-    // PS4 kernel refuses POSIX open() on /dev/da* from user processes
-    // ("device file is not supported" in klog). sceKernelOpen is a
-    // thinner wrapper that sometimes succeeds when the jailbreak has
-    // granted us the authid/sandbox exception required for raw block
-    // device access.
-    int fd = sceKernelOpen(dev, 0 /*O_RDONLY*/, 0);
-    if (fd < 0)
-      fd = open(dev, O_RDONLY);
-    if (fd >= 0) {
-      close(fd);
-      devPath_ = dev;
-      return true;
-    }
-  }
-  return false;
-}
-
 bool NtfsManager::detectShellMount() {
   // The PS4 shell auto-mounts USB mass storage at these paths when the
   // filesystem (usually exFAT or FAT32) is recognised natively.
@@ -299,36 +301,39 @@ bool NtfsManager::detectShellMount() {
   return false;
 }
 
-// Checks whether a block device starts with the NTFS magic "NTFS    "
-// at offset 3 in its boot sector. Returns true only for real NTFS volumes;
-// exFAT, FAT, GPT partition tables etc. are rejected.
-static bool looksLikeNtfs(const char *devPath) {
-  int fd = sceKernelOpen(devPath, 0, 0);
+namespace {
+
+// Lists the NTFS volumes reachable through one device node: the node itself
+// when it is a partition, or every NTFS partition (GPT, MBR, or a disk without
+// a table) when it is a whole disk. exFAT, FAT etc. are never returned.
+std::vector<PartitionScan::Volume> ntfsVolumesOn(const char *devPath) {
+  std::vector<PartitionScan::Volume> out;
+  int fd = openRaw(devPath);
   if (fd < 0)
-    fd = ::open(devPath, O_RDONLY);
-  if (fd < 0)
-    return false;
-  char buf[512];
-  // Must read the whole sector (block devices need 512-aligned IO).
-  if (lseek(fd, 0, SEEK_SET) == (off_t)-1) {
-    close(fd);
-    return false;
+    return out;
+  int64_t sector = probeSectorSize(fd);
+  if (sector > 0) {
+    int64_t size = (int64_t)lseek(fd, 0, SEEK_END);
+    out = PartitionScan::findNtfs(
+        [&](uint64_t off, void *buf, size_t len) {
+          return ps4_dev_aligned_pread(fd, buf, (s64)len, (s64)off, sector) ==
+                 (s64)len;
+        },
+        (uint32_t)sector, size > 0 ? (uint64_t)size : 0);
+    // A volume that spans the node: prefer the size the kernel reports.
+    if (out.size() == 1 && out[0].offset == 0 && size > 0)
+      out[0].size = (uint64_t)size;
   }
-  ssize_t got = ::read(fd, buf, sizeof(buf));
   close(fd);
-  if (got < 11)
-    return false;
-  // NTFS boot sector OEM ID = "NTFS    " at offset 3..10.
-  return std::memcmp(buf + 3, "NTFS    ", 8) == 0;
+  return out;
 }
+
+} // namespace
 
 std::vector<NtfsDeviceInfo> NtfsManager::scan() {
   std::vector<NtfsDeviceInfo> out;
 
-  // 1. Shell mounts (exFAT/FAT auto-mounted by PS4). Each one corresponds
-  // 1:1 to a /dev/daX bus number - remember which buses are already
-  // handled so we don't offer the same disk twice.
-  bool shellTaken[4] = {false, false, false, false};
+  // 1. Shell mounts (exFAT/FAT auto-mounted by PS4).
   static const char *kMounts[] = {
       "/mnt/usb0", "/mnt/usb1", "/mnt/usb2", "/mnt/ext0", "/mnt/ext1",
   };
@@ -347,9 +352,6 @@ std::vector<NtfsDeviceInfo> NtfsManager::scan() {
     closedir(d);
     if (!hasEntry)
       continue;
-    // Mark /dev/daX as "handled by shell" so step 2 doesn't duplicate it.
-    if (idx < 4)
-      shellTaken[idx] = true;
     NtfsDeviceInfo d_;
     d_.path = path;
     d_.label = std::string("USB (") + path + ") - exFAT/FAT";
@@ -357,40 +359,52 @@ std::vector<NtfsDeviceInfo> NtfsManager::scan() {
     out.push_back(std::move(d_));
   }
 
-  // 2. Raw NTFS block devices. Only partitions (/dev/daXsY) with a valid
-  // NTFS boot sector are listed - everything else is noise / duplicates.
-  static const char *kDevices[] = {
-      "/dev/da0s1", "/dev/da0s2", "/dev/da0s3", "/dev/da0s4",
-      "/dev/da1s1", "/dev/da1s2", "/dev/da1s3", "/dev/da1s4",
-      "/dev/da2s1", "/dev/da2s2", "/dev/da2s3", "/dev/da2s4",
-      "/dev/da3s1", "/dev/da3s2", "/dev/da3s3", "/dev/da3s4",
-  };
-  for (auto dev : kDevices) {
-    // Extract bus number from "/dev/daN..." - skip if the shell already
-    // owns this bus (exFAT/FAT drive mounted at /mnt/usbN).
-    int bus = (dev[7] >= '0' && dev[7] <= '9') ? (dev[7] - '0') : -1;
-    if (bus >= 0 && bus < 4 && shellTaken[bus])
-      continue;
-
-    if (!looksLikeNtfs(dev))
-      continue; // only real NTFS volumes
-
-    int fd = sceKernelOpen(dev, 0, 0);
-    if (fd < 0)
-      fd = ::open(dev, O_RDONLY);
-    if (fd < 0)
-      continue;
-    int64_t sz = (int64_t)lseek(fd, 0, SEEK_END);
-    close(fd);
+  // 2. Raw NTFS volumes. Only real NTFS boot sectors are listed, so a drive
+  // the shell already mounted (exFAT/FAT) can never show up twice, while an
+  // NTFS partition next to a FAT one (typical GPT "EFI" layout) still does.
+  auto add = [&out](const std::string &dev, const PartitionScan::Volume &v) {
     NtfsDeviceInfo d_;
     d_.path = dev;
+    d_.offset = v.offset;
+    d_.totalSize = v.size;
+    std::string name = dev;
+    if (v.offset)
+      name += " #" + std::to_string(v.index);
     char b[96];
-    std::snprintf(b, sizeof(b), "NTFS (%s)  %.1f GB", dev,
-                  sz / (1024.0 * 1024.0 * 1024.0));
+    std::snprintf(b, sizeof(b), "NTFS (%s)  %.1f GB", name.c_str(),
+                  v.size / (1024.0 * 1024.0 * 1024.0));
     d_.label = b;
     d_.shellMount = false;
-    d_.totalSize = sz > 0 ? (uint64_t)sz : 0;
     out.push_back(std::move(d_));
+  };
+  for (int bus = 0; bus < 8; ++bus) {
+    const std::string disk = "/dev/da" + std::to_string(bus);
+    const size_t before = out.size();
+
+    // MBR slices, exposed by the kernel as their own nodes.
+    for (int part = 1; part <= 4; ++part) {
+      const std::string dev = disk + "s" + std::to_string(part);
+      for (const auto &v : ntfsVolumesOn(dev.c_str()))
+        if (v.offset == 0)
+          add(dev, v);
+    }
+    if (out.size() != before)
+      continue;
+
+    // GPT disks (and disks without a partition table): the kernel has no
+    // slice nodes for them, so read the table from the disk itself.
+    for (const auto &v : ntfsVolumesOn(disk.c_str()))
+      add(disk, v);
+    if (out.size() != before)
+      continue;
+
+    // Last resort: GPT partition nodes, when only those can be opened.
+    for (int part = 1; part <= 8; ++part) {
+      const std::string dev = disk + "p" + std::to_string(part);
+      for (const auto &v : ntfsVolumesOn(dev.c_str()))
+        if (v.offset == 0)
+          add(dev, v);
+    }
   }
   return out;
 }
@@ -411,6 +425,9 @@ bool NtfsManager::mountDevice(const NtfsDeviceInfo &dev) {
   ntfs_log_set_handler(ntfs_log_handler_null);
   devPath_ = dev.path;
   auto *priv = new PS4DevPriv{-1, 0, 0};
+  priv->base = (int64_t)dev.offset;
+  if (dev.offset)
+    priv->fixedSize = (int64_t)dev.totalSize;
   ntfs_device *d = ntfs_device_alloc(devPath_.c_str(), 0, &g_ps4DevOps, priv);
   if (!d) {
     delete priv;
@@ -435,54 +452,61 @@ bool NtfsManager::mountDevice(const NtfsDeviceInfo &dev) {
 }
 
 bool NtfsManager::mount() {
-  std::lock_guard<std::mutex> lk(mutex_);
-  if (vol_ || useShell_)
+  if (mounted())
     return true;
 
   // Prefer the shell's existing mount (exFAT/FAT USB on PS4): it works
   // without root-level device access and is what the user plugs in.
-  if (detectShellMount()) {
-    useShell_ = true;
-    curDir_ = "/";
-    ntfsLog("shell mount " + devPath_);
+  {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (detectShellMount()) {
+      useShell_ = true;
+      curDir_ = "/";
+      ntfsLog("shell mount " + devPath_);
+      return true;
+    }
+  }
+  for (const auto &dev : scan())
+    if (!dev.shellMount && mountDevice(dev))
+      return true;
+  ntfsLog("no NTFS volume found on /dev/da*");
+  return false;
+}
+
+void NtfsManager::closeFile() {
+  if (openAttr_)
+    ntfs_attr_close((ntfs_attr *)openAttr_);
+  if (openInode_)
+    ntfs_inode_close((ntfs_inode *)openInode_);
+  openAttr_ = nullptr;
+  openInode_ = nullptr;
+  openPath_.clear();
+}
+
+// Keeps the last file open between calls. Resolving the path and decoding the
+// run list for every block made sequential reads of large packages slow.
+bool NtfsManager::openFile(const std::string &path) {
+  if (openAttr_ && openPath_ == path)
     return true;
-  }
-
-  if (!detectDevice()) {
-    ntfsLog("no block device found in /dev/da*");
+  closeFile();
+  ntfs_inode *ni =
+      ntfs_pathname_to_inode((ntfs_volume *)vol_, nullptr, path.c_str());
+  if (!ni)
+    return false;
+  ntfs_attr *na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
+  if (!na) {
+    ntfs_inode_close(ni);
     return false;
   }
-  ntfsLog("picked " + devPath_);
-
-  ntfs_log_set_handler(ntfs_log_handler_null);
-
-  auto *priv = new PS4DevPriv{-1, 0, 0};
-  ntfs_device *d = ntfs_device_alloc(devPath_.c_str(), 0, &g_ps4DevOps, priv);
-  if (!d) {
-    delete priv;
-    ntfsLog("device_alloc failed");
-    return false;
-  }
-
-  ntfs_volume *v = ntfs_device_mount(d, NTFS_MNT_RDONLY);
-  if (!v) {
-    char b[96];
-    std::snprintf(b, sizeof(b), "ntfs_device_mount failed, errno=%d", errno);
-    ntfsLog(b);
-    ntfs_device_free(d);
-    delete priv;
-    return false;
-  }
-  vol_ = v;
-  curDir_ = "/";
-  char b[96];
-  std::snprintf(b, sizeof(b), "mounted OK, size=%lld", (long long)priv->size);
-  ntfsLog(b);
+  openInode_ = ni;
+  openAttr_ = na;
+  openPath_ = path;
   return true;
 }
 
 void NtfsManager::unmount() {
   std::lock_guard<std::mutex> lk(mutex_);
+  closeFile();
   if (vol_) {
     ntfs_umount((ntfs_volume *)vol_, FALSE);
     vol_ = nullptr;
@@ -700,30 +724,16 @@ int64_t NtfsManager::readFile(const std::string &path, uint64_t offset,
     return got;
   }
 
-  if (!vol_)
+  if (!vol_ || !openFile(path))
     return -1;
-  ntfs_inode *ni =
-      ntfs_pathname_to_inode((ntfs_volume *)vol_, nullptr, path.c_str());
-  if (!ni)
-    return -1;
-
-  ntfs_attr *na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-  if (!na) {
-    ntfs_inode_close(ni);
-    return -1;
-  }
-
-  if ((int64_t)offset >= na->data_size) {
-    ntfs_attr_close(na);
-    ntfs_inode_close(ni);
+  ntfs_attr *na = (ntfs_attr *)openAttr_;
+  if ((int64_t)offset >= na->data_size)
     return 0;
-  }
   if (offset + len > (uint64_t)na->data_size)
     len = (uint64_t)na->data_size - offset;
-
   s64 got = ntfs_attr_pread(na, (s64)offset, (s64)len, buf);
-  ntfs_attr_close(na);
-  ntfs_inode_close(ni);
+  if (got <= 0)
+    closeFile(); // start clean if the caller retries (drive unplugged, ...)
   return got;
 }
 
@@ -739,21 +749,7 @@ int64_t NtfsManager::fileSize(const std::string &path) {
     return (int64_t)st.st_size;
   }
 
-  if (!vol_)
+  if (!vol_ || !openFile(path))
     return -1;
-  ntfs_inode *ni =
-      ntfs_pathname_to_inode((ntfs_volume *)vol_, nullptr, path.c_str());
-  if (!ni)
-    return -1;
-
-  ntfs_attr *na = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-  if (!na) {
-    ntfs_inode_close(ni);
-    return -1;
-  }
-
-  int64_t sz = na->data_size;
-  ntfs_attr_close(na);
-  ntfs_inode_close(ni);
-  return sz;
+  return ((ntfs_attr *)openAttr_)->data_size;
 }

@@ -18,6 +18,7 @@
 
 #include "bgft_api.h"
 #include "config.h"
+#include "http_range.h"
 #include "libc_compat.h"
 #include "ntfs_manager.h"
 #include "pkg_installer.h"
@@ -175,6 +176,8 @@ std::string reason(int code) {
     return "Forbidden";
   case 404:
     return "Not Found";
+  case 416:
+    return "Range Not Satisfiable";
   case 503:
     return "Service Unavailable";
   default:
@@ -232,6 +235,14 @@ std::string failCode(int32_t errorCode, int &code) {
                 (unsigned)errorCode);
   return b;
 }
+
+std::string rangeNotSatisfiable(uint64_t total) {
+  return "HTTP/1.1 416 " + reason(416) + "\r\nContent-Range: bytes */" +
+         std::to_string(total) +
+         "\r\nContent-Length: 0\r\nConnection: close\r\n" + kCors + "\r\n";
+}
+
+constexpr size_t kFileBlock = 256 * 1024; // heap buffer for file responses
 
 // Bound + listening socket on `port`, or -1 with `err` = errno.
 int openListener(int port, int &err) {
@@ -612,25 +623,14 @@ bool NetworkService::serveStatic(int fd, const std::string &path,
   else if (name.size() > 4 && name.compare(name.size() - 4, 4, ".pkg") == 0)
     type = "application/octet-stream";
 
-  uint64_t rangeStart = 0, rangeEnd = total - 1;
-  bool hasRange = false;
-  size_t rp = headLower.find("\r\nrange: bytes=");
-  if (rp != std::string::npos) {
-    rp += 15; // strlen("\r\nrange: bytes=")
-    size_t dash = headLower.find('-', rp);
-    if (dash != std::string::npos) {
-      if (dash > rp)
-        rangeStart = std::strtoull(headLower.c_str() + rp, nullptr, 10);
-      size_t eol = headLower.find('\r', dash);
-      std::string endStr = headLower.substr(dash + 1, eol - dash - 1);
-      if (!endStr.empty())
-        rangeEnd = std::strtoull(endStr.c_str(), nullptr, 10);
-      else
-        rangeEnd = total - 1;
-      if (rangeStart <= rangeEnd && rangeEnd < total)
-        hasRange = true;
-    }
+  const HttpRange::Range range = HttpRange::parse(headLower, total);
+  if (range.kind == HttpRange::Kind::Unsatisfiable) {
+    close(in);
+    sendAll(fd, rangeNotSatisfiable(total));
+    return true;
   }
+  const bool hasRange = range.kind == HttpRange::Kind::Partial;
+  const uint64_t rangeStart = range.start, rangeEnd = range.end;
 
   uint64_t length = hasRange ? (rangeEnd - rangeStart + 1) : total;
   std::string hdr;
@@ -650,16 +650,16 @@ bool NetworkService::serveStatic(int fd, const std::string &path,
   if (!headOnly) {
     if (hasRange && rangeStart > 0)
       lseek(in, (off_t)rangeStart, SEEK_SET);
-    char buf[16 * 1024];
+    std::vector<char> buf(kFileBlock);
     uint64_t sent = 0;
     while (ok && sent < length) {
-      size_t want = sizeof(buf);
+      size_t want = buf.size();
       if (length - sent < want)
         want = (size_t)(length - sent);
-      ssize_t n = read(in, buf, want);
+      ssize_t n = read(in, buf.data(), want);
       if (n <= 0)
         break;
-      ok = sendAll(fd, buf, (size_t)n);
+      ok = sendAll(fd, buf.data(), (size_t)n);
       sent += (uint64_t)n;
     }
   }
@@ -692,25 +692,13 @@ bool NetworkService::serveNtfsStream(int fd, const std::string &query,
     return false;
   uint64_t total = (uint64_t)total64;
 
-  uint64_t rangeStart = 0, rangeEnd = total - 1;
-  bool hasRange = false;
-  size_t rp = headLower.find("\r\nrange: bytes=");
-  if (rp != std::string::npos) {
-    rp += 15;
-    size_t dash = headLower.find('-', rp);
-    if (dash != std::string::npos) {
-      if (dash > rp)
-        rangeStart = std::strtoull(headLower.c_str() + rp, nullptr, 10);
-      size_t eol = headLower.find('\r', dash);
-      std::string endStr = headLower.substr(dash + 1, eol - dash - 1);
-      if (!endStr.empty())
-        rangeEnd = std::strtoull(endStr.c_str(), nullptr, 10);
-      else
-        rangeEnd = total - 1;
-      if (rangeStart <= rangeEnd && rangeEnd < total)
-        hasRange = true;
-    }
+  const HttpRange::Range range = HttpRange::parse(headLower, total);
+  if (range.kind == HttpRange::Kind::Unsatisfiable) {
+    sendAll(fd, rangeNotSatisfiable(total));
+    return true;
   }
+  const bool hasRange = range.kind == HttpRange::Kind::Partial;
+  const uint64_t rangeStart = range.start, rangeEnd = range.end;
 
   uint64_t length = hasRange ? (rangeEnd - rangeStart + 1) : total;
   std::string hdr;
@@ -731,17 +719,17 @@ bool NetworkService::serveNtfsStream(int fd, const std::string &query,
 
   bool ok = sendAll(fd, hdr);
   if (!headOnly) {
-    char buf[64 * 1024];
+    std::vector<char> buf(kFileBlock);
     uint64_t sent = 0;
     uint64_t offset = hasRange ? rangeStart : 0;
     while (ok && sent < length) {
-      uint64_t want = sizeof(buf);
+      uint64_t want = buf.size();
       if (length - sent < want)
         want = length - sent;
-      int64_t got = ntfs.readFile(ntfsPath, offset, buf, want);
+      int64_t got = ntfs.readFile(ntfsPath, offset, buf.data(), want);
       if (got <= 0)
         break;
-      ok = sendAll(fd, buf, (size_t)got);
+      ok = sendAll(fd, buf.data(), (size_t)got);
       sent += (uint64_t)got;
       offset += (uint64_t)got;
     }

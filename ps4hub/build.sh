@@ -8,7 +8,7 @@ if command -v make >/dev/null 2>&1; then
     exec make "$@"
 fi
 
-TITLE="PS4Hub"; VERSION="1.29"; TITLE_ID="CPAN00001"
+TITLE="PS4Hub"; VERSION="1.30"; TITLE_ID="CPAN00001"
 CONTENT_ID="IV0000-CPAN00001_00-CONTROLPANEL0000"
 TC=.toolchain/OpenOrbis/PS4Toolchain; LLVM=.toolchain/llvm/bin; GH=.toolchain/goldhen_sdk
 OOBIN=$TC/bin/windows; BUILD=build
@@ -56,7 +56,8 @@ for n in acls attrib attrlist bitmap bootsect cache collate compat compress debu
 done
 
 echo "LD  ps4hub.elf"
-$LLVM/ld.lld.exe -m elf_x86_64 -pie --script $TC/link.x --eh-frame-hdr -L$TC/lib $TC/lib/crt1.o "${OBJS[@]}" \
+$LLVM/ld.lld.exe -m elf_x86_64 -pie --script $TC/link.x --eh-frame-hdr -L$TC/lib \
+    --wrap=sceVideoOutGetResolutionStatus $TC/lib/crt1.o "${OBJS[@]}" \
     -lc -lkernel -lc++ -lSDL2 -lSceUserService -lSceVideoOut -lSceAudioOut -lScePad -lSceSysmodule -lSceSystemService -lSceNet -lSceHttp -lSceSsl \
     -o $BUILD/ps4hub.elf
 

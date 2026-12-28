@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "config.h"
+#include "copy_pipeline.h"
 #include "network_service.h"
 #include "ntfs_manager.h"
 #include "pkg_installer.h"
@@ -125,35 +126,33 @@ void NtfsInstall::run(std::string src, std::string name, int userId) {
     return;
   }
 
-  const uint64_t chunk = 1 << 20; // 1 MiB
-  std::vector<char> buf(chunk);
-  uint64_t off = 0;
-  bool ok = true;
-  while ((int64_t)off < total) {
-    uint64_t want = (uint64_t)total - off;
-    if (want > chunk)
-      want = chunk;
-    int64_t got = ntfs.readFile(src, off, buf.data(), want);
-    if (got <= 0) {
-      ok = false;
-      break;
-    }
-    if (std::fwrite(buf.data(), 1, (size_t)got, out) != (size_t)got) {
-      ok = false;
-      break;
-    }
-    off += (uint64_t)got;
-    std::lock_guard<std::mutex> lk(mutex_);
-    st_.bytesCopied = off;
-  }
-  std::fclose(out);
+  // USB reads and HDD writes overlap; 4 blocks of 2 MiB smooth out the seeks.
+  CopyPipeline::Copier copier(
+      [out](const void *p, size_t n) {
+        return std::fwrite(p, 1, n, out) == n;
+      },
+      [this](uint64_t written) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        st_.bytesCopied = written;
+      },
+      2u << 20, 4);
+  CopyPipeline::Result res = copier.run(
+      (uint64_t)total, [&](uint64_t off, void *p, size_t n) {
+        return ntfs.readFile(src, off, p, n);
+      });
+  // A full disk may only surface when the last data is flushed.
+  if (std::fclose(out) != 0 && res == CopyPipeline::Result::Ok)
+    res = CopyPipeline::Result::WriteFailed;
 
-  if (!ok) {
+  if (res != CopyPipeline::Result::Ok) {
     unlink(dst.c_str());
     std::lock_guard<std::mutex> lk(mutex_);
     st_.phase = Phase::Failed;
-    st_.message =
-        "Copy failed at " + std::to_string(off) + " / " + std::to_string(total);
+    st_.message = std::string(res == CopyPipeline::Result::ReadFailed
+                                  ? "USB read failed at "
+                                  : "Write failed (disk full?) at ") +
+                  std::to_string(copier.written()) + " / " +
+                  std::to_string(total);
     return;
   }
 

@@ -4,6 +4,9 @@ Speaks flatZ RPI (/api/install, /api/get_task_progress, /api/is_exists,
 /api/pause_task, ...) with hex numbers like the real thing, and etaHEN DPI v2
 (POST /upload form, plain-text SUCCESS reply). "Downloads" the package URL
 with 4 MB Range requests like BGFT does, throttled to ~40 MB/s.
+Refuses a package whose content id already has a task (0x80990015), forgets
+tasks under 1 MB once they finish, and starts with two leftover downloads: one
+failed (..STALE..), one that never moves (..STUCK..).
 Usage: python mock_console.py [port]
 """
 import json, re, sys, threading, time, urllib.request
@@ -12,6 +15,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 TASKS = {}
 NEXT = [100]
 LOCK = threading.Lock()
+
+def new_task(cid="", **kw):
+    with LOCK:
+        tid = NEXT[0]; NEXT[0] += 1
+    TASKS[tid] = dict(dict(cid=cid, length=0, transferred=0, paused=False, stopped=False, error=0, done=False), **kw)
+    return tid
+
+def content_id(url):
+    req = urllib.request.Request(url, headers={"Range": "bytes=64-99"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read().decode("ascii", "replace").strip("\0")
+
+def find_task(cid):
+    return next((i for i, t in list(TASKS.items()) if cid and t["cid"] == cid and not t["done"]), None)
+
+new_task("UP0000-CUSA00002_00-STALE00000000000", length=3000000, transferred=1000, error=0x80991404)
+new_task("UP0000-CUSA00003_00-STUCK00000000000", length=3000000, transferred=2000)
 
 def downloader(tid, url):
     t = TASKS[tid]
@@ -35,6 +55,8 @@ def downloader(tid, url):
         t["transferred"] = pos
         time.sleep(len(data) / (40 * 1024 * 1024))
     t["done"] = True
+    if total < 1024 * 1024:
+        del TASKS[tid]
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -56,9 +78,7 @@ class H(BaseHTTPRequestHandler):
             m = re.search(r'name="url"\r\n\r\n(.*?)\r\n', raw)
             if not m: return self.reply(200, "No data received", "text/plain")
             url = m.group(1)
-            with LOCK:
-                tid = NEXT[0]; NEXT[0] += 1
-            TASKS[tid] = dict(length=0, transferred=0, paused=False, stopped=False, error=0, done=False)
+            tid = new_task()
             threading.Thread(target=downloader, args=(tid, url), daemon=True).start()
             print("etaHEN install", url, "| fields:", re.findall(r'name="(\w+)"', raw), flush=True)
             return self.reply(200, f"SUCCESS: Direct install console Task started for URL: {url}", "text/plain")
@@ -66,15 +86,17 @@ class H(BaseHTTPRequestHandler):
         p = self.path
         if p == "/api/install":
             url = body["packages"][0]
-            with LOCK:
-                tid = NEXT[0]; NEXT[0] += 1
-            TASKS[tid] = dict(length=0, transferred=0, paused=False, stopped=False, error=0, done=False)
+            cid = content_id(url)
+            if find_task(cid) is not None:
+                print("flatZ duplicate", cid, flush=True)
+                return self.reply(200, '{ "status": "fail", "error_code": 0x80990015 }\n')
+            tid = new_task(cid)
             threading.Thread(target=downloader, args=(tid, url), daemon=True).start()
             print("flatZ install", url, "-> task", tid, flush=True)
             return self.reply(200, '{ "status": "success", "task_id": %d, "title": "Mock" }\n' % tid)
         if p == "/api/get_task_progress":
             t = TASKS.get(int(body["task_id"]))
-            if not t: return self.reply(500, '{ "status": "fail", "error_code": 0x80990015 }\n')
+            if not t: return self.reply(500, '{ "status": "fail", "error_code": 0x80990019 }\n')
             rest = 0 if not t["length"] else int((t["length"] - t["transferred"]) / (40 * 1024 * 1024))
             return self.reply(200, '{ "status": "success", "bits": 0x0, "error": %d, "length": 0x%X, "transferred": 0x%X, "length_total": 0x%X, "transferred_total": 0x%X, "num_index": 0, "num_total": 1, "rest_sec": %d, "rest_sec_total": %d, "preparing_percent": 100, "local_copy_percent": 0 }\n'
                 % (t["error"], t["length"], t["transferred"], t["length"], t["transferred"], rest, rest))
@@ -83,6 +105,14 @@ class H(BaseHTTPRequestHandler):
             if t:
                 t["paused"] = p == "/api/pause_task"
                 t["stopped"] = p == "/api/stop_task"
+            return self.reply(200, '{ "status": "success" }\n')
+        if p == "/api/find_task":
+            tid = find_task(body["content_id"])
+            if tid is None: return self.reply(200, '{ "status": "fail", "error_code": 0x80990019 }\n')
+            return self.reply(200, '{ "status": "success", "task_id": %d }\n' % tid)
+        if p == "/api/unregister_task":
+            print("unregister", body["task_id"], flush=True)
+            TASKS.pop(int(body["task_id"]), None)
             return self.reply(200, '{ "status": "success" }\n')
         if p == "/api/is_exists":
             return self.reply(200, '{ "status": "success", "exists": "%s", "size": 0x1000 }\n' % ("true" if body.get("title_id") == "CUSA99999" else "false"))
