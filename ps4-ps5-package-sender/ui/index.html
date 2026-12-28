@@ -229,6 +229,14 @@
             <label class="check"><input type="checkbox" data-cfg="confirm_exit" /><span data-i18n="set.confirmD">Ask before quitting while transfers are running</span></label>
           </div>
           <div class="frow">
+            <label data-i18n="set.update">Updates</label>
+            <label class="check"><input type="checkbox" data-cfg="auto_update" /><span data-i18n="set.updateD">Download new versions automatically</span></label>
+          </div>
+          <div class="frow">
+            <span></span>
+            <div class="fline"><button class="btn" id="btn-update"><svg data-icon="refresh"></svg><span id="btn-update-txt" data-i18n="upd.check">Check for updates</span></button><span class="hint" id="upd-status"></span></div>
+          </div>
+          <div class="frow">
             <label data-i18n="set.config">Config file</label>
             <span class="hint" data-i18n="set.configD">%APPDATA%\com.pkgsender.ps4\config.json</span>
           </div>

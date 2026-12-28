@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter};
 use crate::console::{Console, InstallMeta, InstallOutcome, Target};
 use crate::pkg;
 use crate::server::{self, Entry, HttpServer, StartError};
+use crate::update::{self, UpdateStatus};
 use crate::win::{self, PortOwner};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -41,6 +42,7 @@ pub struct Config {
     pub confirm_exit: bool,
     /// "Add all to Queue" keeps the order files were added in.
     pub keep_add_order: bool,
+    pub auto_update: bool,
     pub dragged_files: Vec<String>,
 }
 
@@ -70,6 +72,7 @@ impl Default for Config {
             glass: "light".into(),
             confirm_exit: true,
             keep_add_order: false,
+            auto_update: true,
             dragged_files: vec![],
         }
     }
@@ -169,6 +172,7 @@ pub struct Inner {
     pub queue: Vec<QueueItem>,
     pub server: ServerStatus,
     pub scanning: bool,
+    pub update: UpdateStatus,
     last_finish: Option<Instant>,
 }
 
@@ -182,6 +186,7 @@ pub struct Snapshot {
     pub queue: Vec<QueueItem>,
     pub library: Option<Vec<LibFile>>,
     pub scanning: bool,
+    pub update: UpdateStatus,
 }
 
 pub struct Core {
@@ -197,6 +202,7 @@ pub struct Core {
     logs: Mutex<VecDeque<LogLine>>,
     log_seq: AtomicU64,
     shutting_down: AtomicBool,
+    updating: AtomicBool,
 }
 
 pub fn now_ms() -> u64 {
@@ -332,6 +338,7 @@ impl Core {
                     queue: vec![],
                     server: ServerStatus::default(),
                     scanning: false,
+                    update: UpdateStatus::default(),
                     last_finish: None,
                 }),
                 server: HttpServer::new(log),
@@ -344,6 +351,7 @@ impl Core {
                 logs: Mutex::new(VecDeque::new()),
                 log_seq: AtomicU64::new(1),
                 shutting_down: AtomicBool::new(false),
+                updating: AtomicBool::new(false),
             }
         });
         core
@@ -1344,6 +1352,7 @@ impl Core {
             queue: g.queue.clone(),
             library: with_lib.then(|| g.library.clone()),
             scanning: g.scanning,
+            update: g.update.clone(),
         }
     }
 
@@ -1587,6 +1596,78 @@ impl Core {
         if let Some(qid) = next {
             self.start_item(qid);
         }
+    }
+
+    fn set_update(&self, state: &str, version: &str, percent: u32, error: &str) {
+        let new = UpdateStatus {
+            state: state.into(),
+            version: version.into(),
+            percent,
+            error: error.into(),
+        };
+        let mut g = self.inner.lock().unwrap();
+        if g.update != new {
+            g.update = new;
+            drop(g);
+            self.mark_dirty();
+        }
+    }
+
+    /// Looks for a newer version and installs it next to the running one. It
+    /// is used from the next start on; the UI offers to restart right away.
+    pub fn run_update(&self, exe: &Path) {
+        let Some(api) = update::api_url() else {
+            return;
+        };
+        if self.updating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Once replaced, the running file is no longer the one on disk.
+        if self.inner.lock().unwrap().update.state != "ready" {
+            self.set_update("checking", "", 0, "");
+            let res = update::check(&api).and_then(|found| {
+                let Some(rel) = found else {
+                    return Ok(None);
+                };
+                self.log("info", format!("Downloading version {}", rel.version));
+                let file = update::download(&rel, exe, |p| {
+                    self.set_update("downloading", &rel.version, p, "")
+                })?;
+                update::swap(exe, &file)?;
+                Ok(Some(rel.version))
+            });
+            match res {
+                Ok(None) => self.set_update("latest", env!("CARGO_PKG_VERSION"), 0, ""),
+                Ok(Some(v)) => {
+                    self.log("ok", format!("Version {v} installed, restart to use it"));
+                    self.set_update("ready", &v, 100, "");
+                }
+                Err(e) => {
+                    self.log("warn", format!("Update: {e}"));
+                    self.set_update("error", "", 0, &e);
+                }
+            }
+        }
+        self.updating.store(false, Ordering::SeqCst);
+    }
+
+    /// Checks shortly after the start and then every six hours.
+    pub fn spawn_updater(self: &Arc<Self>, exe: PathBuf) {
+        let c = self.clone();
+        std::thread::Builder::new()
+            .name("updater".into())
+            .spawn(move || {
+                update::cleanup(&exe);
+                std::thread::sleep(Duration::from_secs(3));
+                loop {
+                    let on = c.inner.lock().unwrap().cfg.auto_update;
+                    if on {
+                        c.run_update(&exe);
+                    }
+                    std::thread::sleep(Duration::from_secs(6 * 3600));
+                }
+            })
+            .ok();
     }
 
     pub fn shutdown(&self) {

@@ -25,6 +25,8 @@ const S = {
   iconBusy: 0,
   logFilter: "",
   consoleState: null,
+  update: { state: "" },
+  updateAsked: false,
   lastCfgKey: "",
   lastLookCls: "",
   dirtyQueue: true,
@@ -1137,6 +1139,32 @@ function pushLog(l) {
   });
 }
 
+async function restartForUpdate() {
+  await call("update_restart").catch(() => {});
+}
+
+function renderUpdate() {
+  const u = S.update;
+  const text = {
+    checking: () => t("upd.checking"),
+    downloading: () => t("upd.downloading", { v: u.version, p: u.percent }),
+    latest: () => t("upd.latest", { v: u.version }),
+    ready: () => t("upd.ready", { v: u.version }),
+    error: () => t("upd.error", { e: u.error }),
+  }[u.state];
+  setText($("#upd-status"), text ? text() : "");
+  setText($("#btn-update-txt"), t(u.state === "ready" ? "upd.restart" : "upd.check"));
+  $("#btn-update").disabled = u.state === "checking" || u.state === "downloading";
+
+  // Ask once, and never interrupt a transfer or another question.
+  const busy = S.queue.some((q) => ACTIVE.includes(q.status)) || $("#modal").classList.contains("show");
+  if (u.state === "ready" && !S.updateAsked && !busy) {
+    S.updateAsked = true;
+    confirmBox({ title: t("upd.askT", { v: u.version }), text: t("upd.askP"), yes: t("upd.restart"), no: t("upd.later") })
+      .then((ok) => ok && restartForUpdate());
+  }
+}
+
 function toggleDrawer(force) {
   const drawer = $("#drawer");
   const show = force ?? !drawer.classList.contains("show");
@@ -1177,6 +1205,8 @@ function bindUi() {
       showView(b.dataset.go);
     });
   });
+
+  $("#btn-update").onclick = () => S.update.state === "ready" ? restartForUpdate() : call("update_check").catch(() => {});
 
   $("#btn-scanner").onclick = () => {
     if (!S.cfg) return;
@@ -1343,6 +1373,7 @@ function flushRender() {
   applyLook();
   syncConfig();
   renderServer();
+  renderUpdate();
   if (S.view === "processing") renderQueue();
   else if (S.view === "server") renderLib();
 }
@@ -1353,6 +1384,7 @@ function onSnapshot(s, immediate) {
   S.queue = s.queue;
   if (s.library) S.lib = s.library;
   S.scanning = s.scanning;
+  if (s.update) S.update = s.update;
   S.dirtyQueue = true;
   S.dirtyLib = true;
 

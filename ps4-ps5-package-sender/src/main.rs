@@ -5,6 +5,7 @@ mod core;
 mod http;
 mod pkg;
 mod server;
+mod update;
 mod win;
 
 use std::path::PathBuf;
@@ -14,6 +15,12 @@ use tauri::{DragDropEvent, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::core::{Config, Core, LogLine, Snapshot};
+
+/// Where this exe was started from. Read once at startup, since an update
+/// renames the running file.
+struct ExePath(PathBuf);
+
+const WAIT_ARG: &str = "--wait-pid";
 
 type Shared<'a> = State<'a, Arc<Core>>;
 
@@ -244,7 +251,39 @@ fn quit_app(app: tauri::AppHandle, core: Shared) {
     app.exit(0);
 }
 
+#[tauri::command]
+async fn update_check(core: Shared<'_>, exe: State<'_, ExePath>) -> Result<(), String> {
+    let (c, exe) = (core.inner().clone(), exe.0.clone());
+    blocking(move || c.run_update(&exe)).await
+}
+
+#[tauri::command]
+fn update_restart(
+    app: tauri::AppHandle,
+    core: Shared,
+    exe: State<ExePath>,
+) -> Result<(), String> {
+    // The new process waits for this one, otherwise the single-instance check
+    // would just focus the old window.
+    std::process::Command::new(&exe.0)
+        .args([WAIT_ARG, &std::process::id().to_string()])
+        .spawn()
+        .map_err(|e| format!("cannot start the new version: {e}"))?;
+    core.shutdown();
+    app.exit(0);
+    Ok(())
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pid) = args
+        .iter()
+        .position(|a| a == WAIT_ARG)
+        .and_then(|i| args.get(i + 1)?.parse().ok())
+    {
+        win::wait_for_exit(pid, 20_000);
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // A second launch must not fight for the port - focus the running window instead.
@@ -255,7 +294,7 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let cfg_dir = app
                 .path()
                 .app_config_dir()
@@ -284,6 +323,8 @@ fn main() {
                 });
             }
             core.spawn_workers();
+            core.spawn_updater(exe.clone());
+            app.manage(ExePath(exe));
             app.manage(core);
             Ok(())
         })
@@ -336,6 +377,8 @@ fn main() {
             uninstall,
             open_external,
             reveal_file,
+            update_check,
+            update_restart,
             quit_app
         ])
         .build(tauri::generate_context!())

@@ -15,13 +15,15 @@
 
 #include "config.h"
 #include "gh_plugins.h"
+#include "github_releases.h"
 #include "libc_compat.h"
 #include "update_cleanup.h"
 
 namespace {
 
-constexpr const char *kLatestReleaseUrl =
-    "https://api.github.com/repos/laroping/ps4hub/releases/latest";
+constexpr const char *kRepo = "laroping/ps4hub";
+constexpr int kQuietMaxAge = 60 * 60; // check at startup
+constexpr int kManualMaxAge = 60;
 constexpr const char *kPkgSaveDir = "/data/pkg";
 
 std::mutex g_mutex;
@@ -589,7 +591,8 @@ void SelfUpdater::runCheck(bool quiet) {
     setProgress(State::Checking, "Checking GitHub Releases...");
 
   std::string body, err;
-  if (!GhPlugins::httpsGet(kLatestReleaseUrl, body, 256 * 1024, err)) {
+  if (!GithubReleases::latest(kRepo, quiet ? kQuietMaxAge : kManualMaxAge, body,
+                              err)) {
     if (quiet) {
       std::lock_guard<std::mutex> lk(g_mutex);
       g_snap.busy = false;
@@ -619,8 +622,9 @@ void SelfUpdater::runCheck(bool quiet) {
   }
 
   if (newer) {
-    std::string msg = "PS4Hub v" + rel.version + " available (" +
-                      formatMb(rel.sizeBytes) + ")";
+    std::string msg = "PS4Hub v" + rel.version + " available";
+    if (rel.sizeBytes) // unknown when read from the release page
+      msg += " (" + formatMb(rel.sizeBytes) + ")";
     finishEvent(State::Available, msg, false);
   } else if (quiet) {
     std::lock_guard<std::mutex> lk(g_mutex);
@@ -644,7 +648,7 @@ void SelfUpdater::runUpdate() {
       compareVersions(rel.version, APP_VERSION) <= 0) {
     setProgress(State::Checking, "Fetching latest release info...");
     std::string body, err;
-    if (!GhPlugins::httpsGet(kLatestReleaseUrl, body, 256 * 1024, err) ||
+    if (!GithubReleases::latest(kRepo, kManualMaxAge, body, err) ||
         !parseReleaseJson(body, rel, err)) {
       finishEvent(State::Failed, "Release check failed: " + err, true);
       return;

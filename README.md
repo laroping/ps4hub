@@ -14,8 +14,8 @@ PS4Hub is an on-console PS4 utility for managing `app.db` home layouts, browsing
 
 Download binaries from [Releases](https://github.com/laroping/ps4hub/releases):
 
-- [`ps4hub.pkg`](https://github.com/laroping/ps4hub/releases/download/v1.30/ps4hub.pkg) - PS4Hub v1.30 (`CPAN00001`).
-- [`ps4-ps5-package-sender.exe`](https://github.com/laroping/ps4hub/releases/download/v1.30/ps4-ps5-package-sender.exe) - PS4-PS5 Package Sender v1.1.0 (Windows x64 binary, Rust + Tauri 2 / WebView2).
+- [`ps4hub.pkg`](https://github.com/laroping/ps4hub/releases/download/v1.31/ps4hub.pkg) - PS4Hub v1.31 (`CPAN00001`).
+- [`ps4-ps5-package-sender.exe`](https://github.com/laroping/ps4hub/releases/download/v1.31/ps4-ps5-package-sender.exe) - PS4-PS5 Package Sender v1.2.0 (Windows x64 binary, Rust + Tauri 2 / WebView2).
 
 ---
 

@@ -142,6 +142,17 @@ pub fn port_owner(port: u16) -> Option<PortOwner> {
     })
 }
 
+/// Waits until another process has exited (used after an update restart).
+pub fn wait_for_exit(pid: u32, timeout_ms: u32) {
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            WaitForSingleObject(h, timeout_ms);
+            CloseHandle(h);
+        }
+    }
+}
+
 pub fn kill_process(pid: u32) -> Result<(), String> {
     if pid == std::process::id() || pid <= 4 {
         return Err("refusing to terminate this process".into());

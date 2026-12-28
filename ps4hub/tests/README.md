@@ -34,9 +34,12 @@ $f = "-std=c++17", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
 clang++ $f tests/partition_scan_test.cpp src/partition_scan.cpp -o build/part.exe
 clang++ $f -Itests/host_shims tests/transfer_test.cpp -o build/transfer.exe
 clang++ $f -Itests/host_shims tests/bgft_register_test.cpp -o build/bgft.exe
+clang++ $f tests/github_releases_test.cpp src/github_releases.cpp -o build/github.exe
 ```
 
 - `partition_scan_test`: GPT (incl. >2 TB, 4K sectors, backup header), MBR with
   logical partitions, disks without a table, damaged and foreign contents.
 - `transfer_test`: HTTP range parsing and the threaded USB copy.
 - `bgft_register_test`: leftover download recovery (`0x80990015`).
+- `github_releases_test`: release cache and the fallback when the GitHub API
+  limit is used up.

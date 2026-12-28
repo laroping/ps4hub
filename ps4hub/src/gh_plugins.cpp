@@ -1,4 +1,5 @@
 #include "gh_plugins.h"
+#include "github_releases.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -62,8 +63,7 @@ struct Lock {
   ~Lock() { pthread_mutex_unlock(m); }
 };
 
-const char *kReleaseApi = "https://api.github.com/repos/GoldHEN/"
-                          "GoldHEN_Plugins_Repository/releases/latest";
+const char *kPluginRepo = "GoldHEN/GoldHEN_Plugins_Repository";
 const char *kPatchZip = "https://github.com/GoldHEN/GoldHEN_Patch_Repository/"
                         "raw/gh-pages/patch1.zip";
 const char *kSharePrx = "/data/GoldHEN/plugins/no_share_watermark.prx";
@@ -179,7 +179,7 @@ bool fetchPlugin(const std::string &fileName, std::string &prx,
                  const std::function<void(const std::string &)> &progress) {
   progress("Looking up the latest GoldHEN plugins release...");
   std::string json;
-  if (!httpsGet(kReleaseApi, json, 1u << 20, err))
+  if (!GithubReleases::latest(kPluginRepo, 10 * 60, json, err))
     return false;
   std::string url = firstZipAsset(json);
   if (url.empty()) {
@@ -283,7 +283,8 @@ bool httpsGet(const std::string &url, std::string &body, size_t maxBytes,
       status = 0;
   bool ok = false;
   std::string current = url;
-  static char buf[16384];
+  // Not static: the catalog, the updater and installs run in parallel.
+  std::vector<char> buf(16384);
 
   sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_NET);
   sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_HTTP);
@@ -354,14 +355,14 @@ bool httpsGet(const std::string &url, std::string &body, size_t maxBytes,
     current = next;
   }
   for (;;) {
-    int n = sceHttpReadData(req, buf, sizeof(buf));
+    int n = sceHttpReadData(req, buf.data(), buf.size());
     if (n == 0)
       break;
     if (n < 0) {
       err = "download interrupted";
       goto done;
     }
-    body.append(buf, (size_t)n);
+    body.append(buf.data(), (size_t)n);
     if (body.size() > maxBytes) {
       err = "download too large";
       goto done;
@@ -396,7 +397,7 @@ bool httpsGetToFile(const std::string &url, const std::string &path,
       status = 0;
   bool ok = false;
   std::string current = url;
-  static char buf[32768];
+  std::vector<char> buf(32768);
   FILE *fp = nullptr;
   uint64_t written = 0;
 
@@ -469,14 +470,14 @@ bool httpsGetToFile(const std::string &url, const std::string &path,
     goto done;
   }
   for (;;) {
-    int n = sceHttpReadData(req, buf, sizeof(buf));
+    int n = sceHttpReadData(req, buf.data(), buf.size());
     if (n == 0)
       break;
     if (n < 0) {
       err = "download interrupted";
       goto done;
     }
-    if (std::fwrite(buf, 1, (size_t)n, fp) != (size_t)n) {
+    if (std::fwrite(buf.data(), 1, (size_t)n, fp) != (size_t)n) {
       err = "disk write failed (out of space?)";
       goto done;
     }

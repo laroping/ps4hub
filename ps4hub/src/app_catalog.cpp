@@ -10,6 +10,7 @@
 #include <SDL2/SDL.h>
 
 #include "gh_plugins.h"
+#include "github_releases.h"
 #include "network_service.h"
 #include "pkg_installer.h"
 #include "platform.h"
@@ -22,7 +23,10 @@ namespace {
 constexpr const char *kManifestUrl = "https://pastebin.com/raw/eknpPiVc";
 constexpr const char *kPkgUrlFmt = "https://pkg-zone.com/download/ps4/";
 constexpr const char *kWorkDir = "/user/data/ps4hub";
-constexpr int kAutoRefreshSec = 15;
+constexpr int kInstalledRefreshSec = 15;       // local PARAM.SFO reads only
+constexpr int kOnlineRefreshSec = 6 * 60 * 60; // versions from the internet
+constexpr int kOnlineRetrySec = 2 * 60;        // after a failed refresh
+constexpr int kManualMaxAge = 10 * 60;         // "Refresh" and installs
 
 // Strip leading zeros from each dot-separated segment: "01.53" -> "1.53"
 std::string normalizeVersion(const std::string &v) {
@@ -140,11 +144,9 @@ std::string extractJsonString(const std::string &json, const std::string &key) {
   return json.substr(p, e - p);
 }
 
-bool refreshGitHub(App &app, std::string &err) {
-  std::string apiUrl =
-      "https://api.github.com/repos/" + app.githubRepo + "/releases/latest";
+bool refreshGitHub(App &app, int maxAge, std::string &err) {
   std::string json;
-  if (!GhPlugins::httpsGet(apiUrl, json, 256 * 1024, err))
+  if (!GithubReleases::latest(app.githubRepo, maxAge, json, err))
     return false;
 
   std::string tag = extractJsonString(json, "tag_name");
@@ -225,12 +227,10 @@ bool downloadAndInstallGitHub(
     const App &app, const std::function<void(const std::string &)> &progress,
     std::string &result) {
   mkdir(kWorkDir, 0777);
-  std::string apiUrl =
-      "https://api.github.com/repos/" + app.githubRepo + "/releases/latest";
   std::string json, err;
   progress("Checking latest " + app.name + " release...");
-  if (!GhPlugins::httpsGet(apiUrl, json, 256 * 1024, err)) {
-    result = "GitHub API failed: " + err;
+  if (!GithubReleases::latest(app.githubRepo, kManualMaxAge, json, err)) {
+    result = "Release check failed: " + err;
     return false;
   }
 
@@ -369,7 +369,7 @@ void refreshInstalled() {
   }
 }
 
-bool refreshVersions(std::string &err) {
+bool refreshVersions(std::string &err, bool manual) {
   std::string body;
   if (!GhPlugins::httpsGet(kManifestUrl, body, 64 * 1024, err))
     return false;
@@ -378,7 +378,7 @@ bool refreshVersions(std::string &err) {
   for (auto &a : g_apps) {
     if (a.source == App::Source::GitHub && !a.githubRepo.empty()) {
       std::string ghErr;
-      refreshGitHub(a, ghErr);
+      refreshGitHub(a, manual ? kManualMaxAge : kOnlineRefreshSec, ghErr);
     }
   }
 
@@ -428,23 +428,24 @@ bool startInstall(const std::string &titleId, std::string &err) {
 }
 
 void *autoRefreshLoop(void *) {
-  try {
-    std::string err;
-    refreshVersions(err);
-  } catch (...) {
-  }
+  int untilOnline = 0; // seconds left to the next online refresh
   while (g_autoRun) {
-    for (int i = 0; i < kAutoRefreshSec * 10 && g_autoRun; ++i)
-      SDL_Delay(100);
-    if (!g_autoRun)
-      break;
     try {
-      std::string err;
-      refreshVersions(err);
+      if (untilOnline <= 0) {
+        std::string err;
+        untilOnline = kOnlineRetrySec;
+        if (refreshVersions(err, false))
+          untilOnline = kOnlineRefreshSec;
+      } else {
+        refreshInstalled();
+      }
     } catch (...) {
       // keep the loop alive; a single failed refresh must not take
       // the whole app down.
     }
+    for (int i = 0; i < kInstalledRefreshSec * 10 && g_autoRun; ++i)
+      SDL_Delay(100);
+    untilOnline -= kInstalledRefreshSec;
   }
   return nullptr;
 }

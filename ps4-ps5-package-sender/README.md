@@ -53,6 +53,14 @@ python tools\ui_preview.py                         # UI preview in a browser (mo
 * "Add all to Queue" sorts by name. Enable *Config → Queue order* to keep the order files were added in.
 * Drag & drop PKG files or whole folders onto the window (they appear in Library → Added).
 
+## Updates
+
+* The app checks GitHub Releases on start and every six hours, downloads a newer version, verifies its
+  size and SHA-256 and replaces its own exe. It asks before restarting and never during a transfer;
+  without a restart the new version is used at the next launch. Turn it off in *Settings → Updates*.
+* The release title must contain `Package Sender vX.Y.Z` and the release must carry
+  `ps4-ps5-package-sender.exe`, otherwise the release is ignored.
+
 ## Credits
 
 * **laroping**: https://github.com/laroping

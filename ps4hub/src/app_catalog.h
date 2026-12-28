@@ -23,7 +23,8 @@ struct App {
 
 const std::vector<App> &entries();
 
-bool refreshVersions(std::string &err);
+// `manual`: requested by the user, accepts only recent cached answers.
+bool refreshVersions(std::string &err, bool manual = true);
 
 void refreshInstalled();
 
